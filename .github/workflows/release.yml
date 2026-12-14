@@ -1,0 +1,65 @@
+# Збирає універсальний Rimshot.app і публікує zip у GitHub Releases,
+# коли пушиш тег на кшталт v1.0:  git tag v1.0 && git push origin v1.0
+#
+# Підпис і нотаризація необов'язкові: вмикаються, якщо в Settings → Secrets
+# задано MACOS_CERT_P12 (base64 від .p12), MACOS_CERT_PASSWORD, MACOS_SIGN_ID,
+# APPLE_ID, APPLE_TEAM_ID і APPLE_APP_PASSWORD (пароль застосунку з appleid.apple.com).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      HAS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tests
+        run: ./test.sh
+
+      - name: Import signing certificate
+        if: env.HAS_CERT == 'true'
+        env:
+          P12: ${{ secrets.MACOS_CERT_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/build.keychain"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p ci "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p ci "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+
+      - name: Build
+        env:
+          SIGN_ID: ${{ env.HAS_CERT == 'true' && secrets.MACOS_SIGN_ID || '-' }}
+        run: VERSION="${GITHUB_REF_NAME#v}" ./build.sh
+
+      - name: Notarize
+        if: env.HAS_CERT == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          ZIP="Rimshot-${GITHUB_REF_NAME#v}.zip"
+          xcrun notarytool submit "$ZIP" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple Rimshot.app
+          rm "$ZIP" && ditto -c -k --keepParent Rimshot.app "$ZIP"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "Rimshot-${GITHUB_REF_NAME#v}.zip" \
+            --title "Rimshot $GITHUB_REF_NAME" --generate-notes
